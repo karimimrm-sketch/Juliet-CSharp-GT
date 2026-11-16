@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""
+Juliet C# 1.3 Ground Truth Generator
+خروجی: juliet_csharp_gt.xlsx  و  juliet_csharp_gt.yaml
+"""
+
+import os
+import re
+import yaml
+from openpyxl import Workbook
+from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+from pathlib import Path
+
+# ====================== تنظیمات ======================
+ROOT_DIR = Path(".")  # مسیر ریشه Juliet (جایی که پوشه src هست)
+TESTCASES_DIR = ROOT_DIR / "src" / "testcases"
+OUTPUT_EXCEL = "juliet_csharp_gt.xlsx"
+OUTPUT_YAML = "juliet_csharp_gt.yaml"
+
+# ====================== کمک‌کننده‌ها ======================
+def extract_cwe_from_path(path: Path) -> str:
+    """استخراج شماره CWE از مسیر یا نام فایل"""
+    # مثال: CWE89_SQL_Injection یا CWE-89
+    match = re.search(r"CWE(\d+)", str(path), re.IGNORECASE)
+    if match:
+        return f"CWE-{match.group(1)}"
+    return "CWE-Unknown"
+
+def extract_cwe_name(path: Path) -> str:
+    """نام توصیفی CWE از نام پوشه"""
+    folder = path.parent.name if path.parent.name.startswith("CWE") else path.name
+    # CWE89_SQL_Injection → SQL Injection
+    parts = folder.split("_", 1)
+    if len(parts) > 1:
+        return parts[1].replace("_", " ")
+    return folder
+
+def find_bad_method_and_flaw(content: str):
+    """
+    پیدا کردن متد Bad و خط POTENTIAL FLAW
+    برمی‌گرداند: (line_start_of_Bad, exact_flaw_line, line_range, affected_code, description)
+    """
+    lines = content.splitlines()
+    
+    bad_start = None
+    flaw_line = None
+    flaw_code = ""
+    description = ""
+    
+    # پیدا کردن شروع متد Bad
+    for i, line in enumerate(lines, 1):
+        if re.search(r"public\s+override\s+void\s+Bad\s*\(", line) or \
+           re.search(r"public\s+static\s+void\s+BadSink\s*\(", line) or \
+           re.search(r"private\s+static\s+void\s+BadSink\s*\(", line):
+            bad_start = i
+            break
+    
+    if bad_start is None:
+        return None
+    
+    # پیدا کردن اولین POTENTIAL FLAW بعد از شروع Bad
+    for i in range(bad_start - 1, len(lines)):
+        line = lines[i]
+        if "POTENTIAL FLAW" in line or "POTENTIAL FLAW:" in line:
+            flaw_line = i + 1
+            # کد آسیب‌پذیر معمولاً خط بعدی است
+            if i + 1 < len(lines):
+                flaw_code = lines[i + 1].strip()
+            # توضیح از خود کامنت
+            desc_match = re.search(r"POTENTIAL FLAW:\s*(.+)", line)
+            if desc_match:
+                description = desc_match.group(1).strip()
+            break
+    
+    if flaw_line is None:
+        # اگر FLAW پیدا نشد، خود متد Bad را به عنوان محدوده در نظر بگیر
+        flaw_line = bad_start
+        description = "Vulnerable Bad method"
+        flaw_code = lines[bad_start - 1].strip() if bad_start <= len(lines) else ""
+    
+    # محدوده تقریبی (از شروع Bad تا حدود ۲۰ خط بعد یا تا پایان متد)
+    line_end = min(flaw_line + 15, len(lines))
+    line_range = f"{bad_start}-{line_end}"
+    
+    return {
+        "exact_line": flaw_line,
+        "line_range": line_range,
+        "affected_code": flaw_code[:300],  # محدود کردن طول
+        "description": description[:500]
+    }
+
+def process_file(file_path: Path, relative_path: str):
+    """پردازش یک فایل .cs و برگرداندن entry در صورت وجود Bad"""
+    try:
+        content = file_path.read_text(encoding="utf-8", errors="ignore")
+    except Exception as e:
+        print(f"[!] Cannot read {file_path}: {e}")
+        return None
+    
+    # فقط فایل‌هایی که متد Bad دارند
+    if not re.search(r"\bBad\s*\(", content) and not re.search(r"\bBadSink\s*\(", content):
+        return None
+    
+    result = find_bad_method_and_flaw(content)
+    if result is None:
+        return None
+    
+    cwe_id = extract_cwe_from_path(file_path)
+    cwe_name = extract_cwe_name(file_path)
+    
+    # ساخت ID یکتا
+    file_stem = file_path.stem
+    entry_id = f"JULIET-CSHARP-{cwe_id.replace('-', '')}-{file_stem}-L{result['exact_line']}"
+    
+    return {
+        "id": entry_id,
+        "language": "csharp",
+        "file": relative_path.replace("\\", "/"),
+        "line_start": result["exact_line"],
+        "line_end": result["exact_line"],
+        "cwe": [cwe_id],
+        "category": cwe_name.lower().replace(" ", "_"),
+        "severity": "high",  # می‌توانی بعداً دقیق‌تر کنی
+        "expected": "vulnerable",
+        "tags": [],
+        "difficulty": "medium",
+        "notes": result["description"],
+        # برای Excel
+        "exact_vulnerable_line": result["exact_line"],
+        "line_range": result["line_range"],
+        "vulnerability_name": cwe_name,
+        "cwe_id": cwe_id,
+        "cwe_name": cwe_name,
+        "secondary_cwe": "",
+        "affected_code": result["affected_code"],
+        "description": result["description"]
+    }
+
+# ====================== اجرای اصلی ======================
+def main():
+    if not TESTCASES_DIR.exists():
+        print(f"[!] پوشه testcases پیدا نشد: {TESTCASES_DIR}")
+        print("اسکریپت را در ریشه پروژه Juliet اجرا کن (جایی که پوشه src وجود دارد).")
+        return
+    
+    print("[*] شروع اسکن فایل‌های .cs ...")
+    
+    entries = []
+    excel_rows = []
+    
+    for cs_file in TESTCASES_DIR.rglob("*.cs"):
+        # مسیر نسبی برای ذخیره در GT
+        try:
+            rel_path = str(cs_file.relative_to(ROOT_DIR))
+        except ValueError:
+            rel_path = str(cs_file)
+        
+        entry = process_file(cs_file, rel_path)
+        if entry:
+            entries.append(entry)
+            excel_rows.append(entry)
+    
+    print(f"[+] تعداد آسیب‌پذیری‌های پیدا شده (متد Bad): {len(entries)}")
+    
+    # ---------- ساخت YAML ----------
+    yaml_data = {
+        "lab": "Juliet-CSharp-1.3",
+        "lab_version": "1.3",
+        "domain": "sast",
+        "entries": []
+    }
+    
+    for e in entries:
+        yaml_data["entries"].append({
+            "id": e["id"],
+            "language": e["language"],
+            "file": e["file"],
+            "line_start": e["line_start"],
+            "line_end": e["line_end"],
+            "cwe": e["cwe"],
+            "category": e["category"],
+            "severity": e["severity"],
+            "expected": e["expected"],
+            "tags": e["tags"],
+            "difficulty": e["difficulty"],
+            "notes": e["notes"]
+        })
+    
+    with open(OUTPUT_YAML, "w", encoding="utf-8") as f:
+        yaml.dump(yaml_data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    
+    print(f"[+] فایل YAML ساخته شد: {OUTPUT_YAML}")
+    
+    # ---------- ساخت Excel ----------
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Ground Truth"
+    
+    headers = [
+        "tooska", "File_Path", "Exact_Vulnerable_Line", "Line_Range",
+        "Vulnerability_Name", "CWE_ID", "CWE_Name", "Secondary_CWE",
+        "Affected_Code", "Description"
+    ]
+    
+    # استایل هدر
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="2F5496", end_color="2F5496", fill_type="solid")
+    thin_border = Border(
+        left=Side(style='thin'),
+        right=Side(style='thin'),
+        top=Side(style='thin'),
+        bottom=Side(style='thin')
+    )
+    
+    for col, header in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", wrap_text=True)
+        cell.border = thin_border
+    
+    # پر کردن ردیف‌ها (ستون tooska خالی می‌ماند)
+    for row_idx, e in enumerate(excel_rows, 2):
+        ws.cell(row=row_idx, column=1, value="")  # tooska خالی
+        ws.cell(row=row_idx, column=2, value=e["file"])
+        ws.cell(row=row_idx, column=3, value=e["exact_vulnerable_line"])
+        ws.cell(row=row_idx, column=4, value=e["line_range"])
+        ws.cell(row=row_idx, column=5, value=e["vulnerability_name"])
+        ws.cell(row=row_idx, column=6, value=e["cwe_id"])
+        ws.cell(row=row_idx, column=7, value=e["cwe_name"])
+        ws.cell(row=row_idx, column=8, value=e["secondary_cwe"])
+        ws.cell(row=row_idx, column=9, value=e["affected_code"])
+        ws.cell(row=row_idx, column=10, value=e["description"])
+        
+        for col in range(1, 11):
+            ws.cell(row=row_idx, column=col).border = thin_border
+            ws.cell(row=row_idx, column=col).alignment = Alignment(wrap_text=True, vertical="top")
+    
+    # عرض ستون‌ها
+    column_widths = [8, 55, 12, 12, 35, 12, 30, 20, 50, 60]
+    for i, width in enumerate(column_widths, 1):
+        ws.column_dimensions[chr(64 + i) if i <= 26 else "A"].width = width
+    
+    # فریز کردن هدر
+    ws.freeze_panes = "A2"
+    
+    wb.save(OUTPUT_EXCEL)
+    print(f"[+] فایل Excel ساخته شد: {OUTPUT_EXCEL}")
+    print("\n[✓] کار تمام شد.")
+
+if __name__ == "__main__":
+    main()
